@@ -1,0 +1,16 @@
+kloppy==3.19.1
+matplotlib==3.11.2
+numpy==2.5.5
+opencv-python==5.1.0.95
+pandas==3.1.2
+penaltyblog==1.13.2
+pitchapi==0.1.8
+pyarrow==26.0.1
+pytest==9.1.1
+python-dotenv==1.2.4
+ruptures==1.1.10
+scikit-learn==1.10.0
+scipy==1.18.1
+socceraction==1.1.1
+soccerdata==2026.43.0
+statsmodels==0.15.0

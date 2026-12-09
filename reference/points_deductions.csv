@@ -1,0 +1,8 @@
+# Premier League points deductions, 2016/17 onwards (date the deduction took effect in the table).
+# Written from memory: VERIFY against Wikipedia before publishing anything that relies on it.
+# Everton 2023/24: -10 in November, cut to -6 on appeal in February (+4), then a further -2 in April.
+season,team,date,points
+2023-2024,Everton,2023-11-17,-10
+2023-2024,Everton,2024-02-26,4
+2023-2024,Everton,2024-04-08,-2
+2023-2024,Nott'm Forest,2024-03-18,-4
