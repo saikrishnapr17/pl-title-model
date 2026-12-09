@@ -51,3 +51,12 @@ FOOTBALL_DATA_NAMES = {
     "Sunderland": ["Sunderland"],
     "Nott'm Forest": ["Nott'm Forest"],
 }
+
+# PitchAPI (Phase 6c). The key lives in .env as PITCHAPI_KEY (never committed).
+PITCHAPI_PL_LEAGUE_ID = "l_4WFCIZ"   # English Premier League; free plan, seasons 2021/22 to 2026/27
+PITCHAPI_CACHE = CACHE / "pitchapi"
+
+# The Odds API: live pre-match odds for upcoming fixtures. Key in .env as ODDS_API_KEY.
+# Free plan: 500 credits a month; one request for EPL head-to-head odds in one region costs 1 credit.
+# It has no Premier League title (outright) market, so title odds come from simulating market-implied ratings.
+ODDS_API_SPORT = "soccer_epl"

@@ -2,8 +2,6 @@
 
 xG-based team ratings, Dixon-Coles scorelines and a 10,000-season Monte Carlo simulation of the rest of the 2026/27 Premier League. Data comes from [FPL Core Insights](https://github.com/olbauday/FPL-Core-Insights). Bookmaker odds come from [football-data.co.uk](https://www.football-data.co.uk).
 
-The build plan is in `PLAN.md`.
-
 ## Quick start
 
 ```bash
