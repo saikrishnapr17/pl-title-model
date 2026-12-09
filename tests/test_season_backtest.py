@@ -7,6 +7,7 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 import season_backtest as sb  # noqa: E402
+from load import league_table  # noqa: E402
 from simulate import SimResult  # noqa: E402
 
 
@@ -17,7 +18,7 @@ def test_final_table_applies_deductions():
     # only deductions made before the cutoff count
     mid = sb.table_with_deductions(sb.fd_team_matches("2023-2024").query("kickoff_time < '2024-01-01'"),
                                    "2023-2024", before=pd.Timestamp("2024-01-01"))
-    full = sb.league_table(sb.fd_team_matches("2023-2024").query("kickoff_time < '2024-01-01'"))
+    full = league_table(sb.fd_team_matches("2023-2024").query("kickoff_time < '2024-01-01'"))
     assert mid.loc["Everton", "points"] == full.loc["Everton", "points"] - 10
 
 

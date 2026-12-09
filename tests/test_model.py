@@ -60,3 +60,9 @@ def test_simulation_fast_and_consistent(tm):
 def test_rps_known_values():
     assert backtest.rps(np.array([[1.0, 0, 0]]), np.array([0]))[0] == 0
     assert backtest.rps(np.array([[0, 0, 1.0]]), np.array([0]))[0] == 1
+
+
+def test_extreme_lambdas_are_capped():
+    rng = np.random.default_rng(0)
+    sh, sa = S.sample_scores(np.clip(np.array([25.0, 1.2]), S.LAM_MIN, S.LAM_MAX), np.array([0.5, 1.0]), -0.1, rng)
+    assert sh[0] > 0  # an uncapped 25 would give an all-NaN grid and a silent 0-0

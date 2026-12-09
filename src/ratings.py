@@ -98,19 +98,21 @@ def _expand(n: int) -> np.ndarray:
     return T
 
 
-def poisson_irls(X, y, w=None, penalty=0.0, penalize_from=2, max_iter=100, tol=1e-10):
+def poisson_irls(X, y, w=None, penalty=0.0, penalize_from=2, prior_mean=None, max_iter=100, tol=1e-10):
     """Weighted Poisson regression with an optional ridge penalty (y need not be integer).
 
+    The penalty pulls coefficients towards prior_mean (zero by default).
     Returns (beta, inverse penalised Fisher information).
     """
     w = np.ones(len(y)) if w is None else np.asarray(w, float)
     P = np.zeros(X.shape[1])
     P[penalize_from:] = penalty
-    beta = np.zeros(X.shape[1])
+    m = np.zeros(X.shape[1]) if prior_mean is None else np.asarray(prior_mean, float)
+    beta = m.copy()
     beta[0] = np.log(np.average(y, weights=w))
     for _ in range(max_iter):
         mu = np.exp(X @ beta)
-        grad = X.T @ (w * (y - mu)) - P * beta
+        grad = X.T @ (w * (y - mu)) - P * (beta - m)
         H = (X * (w * mu)[:, None]).T @ X + np.diag(P)
         step = np.linalg.solve(H, grad)
         beta += step
@@ -122,11 +124,14 @@ def poisson_irls(X, y, w=None, penalty=0.0, penalize_from=2, max_iter=100, tol=1
 
 
 def fit_ratings(team_matches: pd.DataFrame, target: str = "xg_for", penalty: float | None = None,
-                xi: float | None = None, as_of: pd.Timestamp | None = None, teams: list[str] | None = None) -> Ratings:
+                xi: float | None = None, as_of: pd.Timestamp | None = None, teams: list[str] | None = None,
+                prior: tuple[pd.Series, pd.Series] | None = None) -> Ratings:
     """Fit attack/defence ratings on one row per team per match.
 
     penalty: ridge strength on attack/defence (config.RATING_PENALTY by default).
     xi: Dixon-Coles time decay; weight = exp(-xi * days before as_of).
+    prior: (attack, defence) indexed by team. The penalty pulls ratings towards these instead of
+        towards zero, so with little data a team starts from its prior. Each is centred to sum to zero.
     """
     penalty = config.RATING_PENALTY if penalty is None else penalty
     xi = config.RATING_XI if xi is None else xi
@@ -139,7 +144,16 @@ def fit_ratings(team_matches: pd.DataFrame, target: str = "xg_for", penalty: flo
         as_of = as_of or tm["kickoff_time"].max()
         days = (as_of - tm["kickoff_time"]).dt.total_seconds().to_numpy() / 86400
         w = np.exp(-xi * np.clip(days, 0, None))
-    beta_r, cov_r = poisson_irls(X, y, w=w, penalty=penalty)
+    prior_mean = None
+    if prior is not None:
+        att0 = prior[0].reindex(teams)
+        def0 = prior[1].reindex(teams)
+        if att0.isna().any() or def0.isna().any():
+            raise ValueError(f"prior missing for {sorted(set(att0[att0.isna()].index) | set(def0[def0.isna()].index))}")
+        att0, def0 = (att0 - att0.mean()).to_numpy(), (def0 - def0.mean()).to_numpy()
+        # Reduced (sum-to-zero) coordinates are the first n-1 teams of each block.
+        prior_mean = np.concatenate([[0.0, 0.0], att0[:-1], def0[:-1]])
+    beta_r, cov_r = poisson_irls(X, y, w=w, penalty=penalty, prior_mean=prior_mean)
 
     # Quasi-Poisson dispersion: xG is not Poisson-distributed, so scale the covariance.
     mu = np.exp(X @ beta_r)

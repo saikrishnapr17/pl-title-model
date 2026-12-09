@@ -10,9 +10,14 @@ Two data sets:
 Checkpoints are "after k matches" (70 ~ gameweek 7, 140 ~ 14, ...): matches are sorted by date,
 the cutoff is the date of match k + 1, and everything before that date is known.
 
+Two studies:
+    uncertainty  is rating uncertainty needed, and is it the right width?  (season_backtest_*.csv)
+    prior        do priors from last season or the betting market help?   (season_backtest_prior_*.csv)
+
 Usage:
-    python src/season_backtest.py            # tune goals ratings, run everything, write outputs
-    python src/season_backtest.py --n 2000   # faster, noisier
+    python src/season_backtest.py                  # uncertainty study (tunes goals ratings first)
+    python src/season_backtest.py --study prior    # prior study, settings from outputs/prior_tuning.csv
+    python src/season_backtest.py --n 2000         # faster, noisier
 """
 from __future__ import annotations
 
@@ -30,64 +35,15 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import config  # noqa: E402
 from backtest import evaluate, make_rating_model  # noqa: E402
-from benchmark import fetch_football_data  # noqa: E402
-from load import league_table, load_team_matches  # noqa: E402
+from history import deductions, fd_team_matches, matches_from_team_matches, table_with_deductions  # noqa: E402,F401
+from prior import Context  # noqa: E402
 from ratings import fit_ratings  # noqa: E402
 from simulate import simulate  # noqa: E402
 
 GOALS_SEASONS = [f"{y}-{y + 1}" for y in range(2016, 2026)]
 XG_SEASONS = config.HISTORY_SEASONS
 CHECKPOINTS = [70, 140, 210, 280]
-DEDUCTIONS_FILE = config.ROOT / "reference" / "points_deductions.csv"
-
-
-# ---------------------------------------------------------------- data
-def fd_team_matches(season: str) -> pd.DataFrame:
-    """football-data.co.uk results in the same two-rows-per-match shape as load_team_matches."""
-    d = pd.read_csv(fetch_football_data(season), encoding="latin-1").dropna(subset=["HomeTeam", "FTHG"]).copy()
-    d["kickoff_time"] = pd.to_datetime(d["Date"], dayfirst=True, format="mixed")
-    d = d.sort_values(["kickoff_time", "HomeTeam"]).reset_index(drop=True)
-    if len(d) != 380:
-        raise ValueError(f"{season}: {len(d)} matches in football-data file, expected 380")
-    d["match_id"] = [f"fd{season}-{i}" for i in range(len(d))]
-    d["gameweek"] = d.index // 10 + 1  # pseudo-gameweek, used only by the match backtest's START_GW
-    rows = []
-    for side, opp, gf, ga, is_home in (("HomeTeam", "AwayTeam", "FTHG", "FTAG", 1), ("AwayTeam", "HomeTeam", "FTAG", "FTHG", 0)):
-        rows.append(pd.DataFrame({
-            "season": season, "match_id": d.match_id, "gameweek": d.gameweek, "kickoff_time": d.kickoff_time,
-            "finished": True, "team": d[side], "opponent": d[opp], "home": is_home,
-            "goals_for": d[gf].astype(float), "goals_against": d[ga].astype(float),
-            "xg_for": np.nan, "xg_against": np.nan,
-        }))
-    tm = pd.concat(rows, ignore_index=True)
-    tm["points"] = np.where(tm.goals_for > tm.goals_against, 3, np.where(tm.goals_for == tm.goals_against, 1, 0))
-    return tm.sort_values(["kickoff_time", "match_id", "home"], ascending=[True, True, False]).reset_index(drop=True)
-
-
-def matches_from_team_matches(tm: pd.DataFrame) -> pd.DataFrame:
-    """One row per match (home perspective), with the columns backtest.evaluate needs."""
-    h = tm[tm.home == 1].rename(columns={"team": "home_team", "opponent": "away_team",
-                                         "goals_for": "home_goals", "goals_against": "away_goals"})
-    m = h[["season", "match_id", "gameweek", "kickoff_time", "home_team", "away_team", "home_goals", "away_goals"]]
-    m = m.sort_values(["kickoff_time", "match_id"]).reset_index(drop=True)
-    m["date"] = m.kickoff_time.dt.normalize()
-    return m
-
-
-def deductions(season: str, before: pd.Timestamp | None = None) -> pd.Series:
-    d = pd.read_csv(DEDUCTIONS_FILE, comment="#", parse_dates=["date"])
-    d = d[d.season == season]
-    if before is not None:
-        d = d[d.date < before]
-    return d.groupby("team").points.sum()
-
-
-def table_with_deductions(tm: pd.DataFrame, season: str, before: pd.Timestamp | None = None) -> pd.DataFrame:
-    t = league_table(tm).drop(columns="pos")
-    t["points"] = t["points"].add(deductions(season, before), fill_value=0).astype(int)
-    t = t.sort_values(["points", "gd", "gf"], ascending=False)
-    t["pos"] = range(1, len(t) + 1)
-    return t
+PRIOR_CHECKPOINTS = [30, 70, 140, 210, 280]   # a prior should matter most early, so add ~gameweek 3
 
 
 # ---------------------------------------------------------------- models
@@ -99,6 +55,12 @@ class Variant:
     xi: float | None = None
     sample: bool = True            # draw ratings from their uncertainty in each simulated season
     cov_mult: float = 1.0          # scale the whole rating covariance (tests over/under-confidence)
+    prior: str | None = None       # None, "last_season", "market", or "market_only" (simulate market ratings)
+    k: float = 1.0                 # last-season prior: share of last season's rating kept
+    market_xi: float = 0.0         # market prior: time decay on odds-implied ratings
+
+    def spec(self) -> dict:
+        return {"prior": self.prior, "k": self.k, "market_xi": self.market_xi}
 
 
 def variants(target: str, penalty: float, xi: float) -> list[Variant]:
@@ -112,12 +74,31 @@ def variants(target: str, penalty: float, xi: float) -> list[Variant]:
     ]
 
 
-def forecast(v: Variant, tm: pd.DataFrame, season: str, cutoff: pd.Timestamp, n_sims: int, seed: int):
+def prior_variants(kind: str, best: dict) -> list[Variant]:
+    """Baseline plus each prior, with settings from the match-backtest tuning (outputs/prior_tuning.csv)."""
+    from prior import GOALS, XG
+    s = GOALS if kind == "goals" else XG
+    kw = dict(target=s["target"], xi=s["xi"])
+    ls, mk, mo = best["last season"], best["market"], best["market only"]
+    return [
+        Variant("no prior", penalty=s["penalty"], **kw),
+        Variant("last-season prior", penalty=ls["penalty"], prior="last_season", k=ls["k"], **kw),
+        Variant("market prior", penalty=mk["penalty"], prior="market", market_xi=mk["market_xi"], **kw),
+        Variant("market only", penalty=s["penalty"], prior="market_only", market_xi=mo["market_xi"], **kw),
+    ]
+
+
+def forecast(v: Variant, ctx: Context, cutoff: pd.Timestamp, n_sims: int, seed: int):
+    tm, season = ctx.tm, ctx.season
     train = tm[tm.kickoff_time < cutoff]
     rest = tm[(tm.kickoff_time >= cutoff) & (tm.home == 1)]
     fixtures = rest.rename(columns={"team": "home_team", "opponent": "away_team"})[["home_team", "away_team"]]
-    r = fit_ratings(train, target=v.target, penalty=v.penalty, xi=v.xi, as_of=cutoff,
-                    teams=sorted(set(tm.team)))
+    r = fit_ratings(train, target=v.target, penalty=v.penalty, xi=v.xi, as_of=cutoff, teams=ctx.teams,
+                    prior=ctx.prior(v.spec(), cutoff))
+    if v.prior == "market_only":
+        # Market ratings as the centre; the data fit's covariance as their uncertainty.
+        m = ctx.market(cutoff, v.market_xi)
+        r = dataclasses.replace(m, cov=r.cov, dispersion=r.dispersion)
     if v.cov_mult != 1.0:
         r = dataclasses.replace(r, cov=r.cov * v.cov_mult)
     # manager_changes.csv uses FPL Core names; translate for football-data seasons.
@@ -161,17 +142,19 @@ def score(res, final: pd.DataFrame) -> tuple[dict, pd.DataFrame]:
     return metrics, teams
 
 
-def run_dataset(label: str, seasons: list[str], load_fn, vs: list[Variant], n_sims: int):
+def run_dataset(label: str, seasons: list[str], kind: str, vs: list[Variant], n_sims: int,
+                checkpoints: list[int] = CHECKPOINTS):
     rows, team_rows = [], []
     for season in seasons:
-        tm = load_fn(season)
+        ctx = Context(kind, season)
+        tm = ctx.tm
         final = table_with_deductions(tm, season)
         dates = tm[tm.home == 1].kickoff_time.sort_values().dt.normalize().to_numpy()
-        for k in CHECKPOINTS:
+        for k in checkpoints:
             cutoff = pd.Timestamp(dates[k])
             for vi, v in enumerate(vs):
                 # Same seed for every variant at a checkpoint, so differences are not simulation noise.
-                res = forecast(v, tm, season, cutoff, n_sims, seed=config.SEED + k)
+                res = forecast(v, ctx, cutoff, n_sims, seed=config.SEED + k)
                 m, t = score(res, final)
                 played = int((tm[tm.home == 1].kickoff_time < cutoff).sum())
                 rows.append({"data": label, "variant": v.name, "season": season, "checkpoint": k,
@@ -226,29 +209,44 @@ def summarise(detail: pd.DataFrame) -> pd.DataFrame:
     return out
 
 
-def main(n_sims: int = 5000):
+def best_prior_settings(kind: str) -> dict:
+    t = pd.read_csv(config.OUTPUTS / "prior_tuning.csv")
+    t = t[t.data == kind].sort_values("rps")
+    return {name: g.iloc[0].to_dict() for name, g in t.groupby("prior")}
+
+
+def main(n_sims: int = 5000, study: str = "uncertainty"):
     t0 = time.time()
     config.OUTPUTS.mkdir(exist_ok=True)
 
-    print("Tuning goals-only ratings on the match backtest (2016/17 to 2025/26):")
-    tune = tune_goals(GOALS_SEASONS)
-    tune.to_csv(config.OUTPUTS / "season_backtest_goals_tuning.csv", index=False)
-    best = tune.iloc[0]
-    print(f"  -> penalty={best.penalty} xi={best.xi}\n")
+    if study == "uncertainty":
+        print("Tuning goals-only ratings on the match backtest (2016/17 to 2025/26):")
+        tune = tune_goals(GOALS_SEASONS)
+        tune.to_csv(config.OUTPUTS / "season_backtest_goals_tuning.csv", index=False)
+        best = tune.iloc[0]
+        print(f"  -> penalty={best.penalty} xi={best.xi}\n")
+        make = {"goals": variants("goals_for", best.penalty, best.xi),
+                "xg": variants("xg_for", config.RATING_PENALTY, config.RATING_XI)}
+        checkpoints, suffix = CHECKPOINTS, ""
+    else:
+        make = {kind: prior_variants(kind, best_prior_settings(kind)) for kind in ("goals", "xg")}
+        for kind, vs in make.items():
+            print(kind, [(v.name, v.penalty, v.k, v.market_xi) for v in vs])
+        checkpoints, suffix = PRIOR_CHECKPOINTS, "_prior"
 
     print("Season forecasts:")
     rows, teams = [], []
-    for label, seasons, load_fn, target, pen, xi in [
-        ("goals 2016-2026", GOALS_SEASONS, fd_team_matches, "goals_for", best.penalty, best.xi),
-        ("goals 2024-2026", XG_SEASONS, fd_team_matches, "goals_for", best.penalty, best.xi),
-        ("xg 2024-2026", XG_SEASONS, load_team_matches, "xg_for", config.RATING_PENALTY, config.RATING_XI),
+    for label, seasons, kind in [
+        ("goals 2016-2026", GOALS_SEASONS, "goals"),
+        ("goals 2024-2026", XG_SEASONS, "goals"),
+        ("xg 2024-2026", XG_SEASONS, "xg"),
     ]:
         if label == "goals 2024-2026":  # same forecasts as the long run, just reported on the xG seasons
             r_, t_ = [r for r in rows if r["season"] in seasons], [t for t in teams if t.season.iloc[0] in seasons]
             rows += [{**r, "data": label} for r in r_]
             teams += [t.assign(data=label) for t in t_]
             continue
-        r_, t_ = run_dataset(label, seasons, load_fn, variants(target, pen, xi), n_sims)
+        r_, t_ = run_dataset(label, seasons, kind, make[kind], n_sims, checkpoints)
         rows += r_
         teams += t_
 
@@ -258,11 +256,11 @@ def main(n_sims: int = 5000):
     cal = calibration(teams)
     by_checkpoint = detail.groupby(["data", "variant", "checkpoint"])[METRICS].mean()
 
-    detail.to_csv(config.OUTPUTS / "season_backtest.csv", index=False)
-    teams.to_csv(config.OUTPUTS / "season_backtest_predictions.csv", index=False)
-    summary.to_csv(config.OUTPUTS / "season_backtest_summary.csv")
-    by_checkpoint.to_csv(config.OUTPUTS / "season_backtest_by_checkpoint.csv")
-    cal.to_csv(config.OUTPUTS / "season_backtest_calibration.csv", index=False)
+    detail.to_csv(config.OUTPUTS / f"season_backtest{suffix}.csv", index=False)
+    teams.to_csv(config.OUTPUTS / f"season_backtest_predictions{suffix}.csv", index=False)
+    summary.to_csv(config.OUTPUTS / f"season_backtest_summary{suffix}.csv")
+    by_checkpoint.to_csv(config.OUTPUTS / f"season_backtest_by_checkpoint{suffix}.csv")
+    cal.to_csv(config.OUTPUTS / f"season_backtest_calibration{suffix}.csv", index=False)
 
     pd.set_option("display.width", 200)
     print("\nSummary (lower is better, except points_in_80pct_interval which should be near 0.80):")
@@ -276,4 +274,6 @@ def main(n_sims: int = 5000):
 if __name__ == "__main__":
     ap = argparse.ArgumentParser()
     ap.add_argument("--n", type=int, default=5000, help="simulated seasons per forecast")
-    main(ap.parse_args().n)
+    ap.add_argument("--study", choices=["uncertainty", "prior"], default="uncertainty")
+    a = ap.parse_args()
+    main(a.n, a.study)

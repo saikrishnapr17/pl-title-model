@@ -24,6 +24,9 @@ from load import league_table, load_fixtures, load_team_matches  # noqa: E402
 from ratings import MAX_GOALS, Ratings, dc_grid, fit_ratings  # noqa: E402
 
 
+LAM_MIN, LAM_MAX = 0.05, 8.0
+
+
 @dataclass
 class SimResult:
     teams: list[str]
@@ -95,6 +98,9 @@ def simulate(ratings: Ratings, table: pd.DataFrame, fixtures: pd.DataFrame, n_si
         lam_a = np.exp(base + att[:, a] - dfn[:, h])
         if lambda_adjust is not None:
             lam_h, lam_a = lambda_adjust(h_name, a_name, lam_h, lam_a)
+        # Very early in a season a few rating draws are extreme (15+ expected goals), which breaks the
+        # 0-10 goal grid. Cap at a level no real match reaches.
+        lam_h, lam_a = np.clip(lam_h, LAM_MIN, LAM_MAX), np.clip(lam_a, LAM_MIN, LAM_MAX)
         sh, sa = sample_scores(lam_h, lam_a, rho, rng)
         gf[:, h] += sh; ga[:, h] += sa
         gf[:, a] += sa; ga[:, a] += sh
@@ -112,6 +118,16 @@ def simulate(ratings: Ratings, table: pd.DataFrame, fixtures: pd.DataFrame, n_si
     return SimResult(teams, pts, gd, gf, position, results, P, fixtures.reset_index(drop=True))
 
 
+def live_prior(cutoff: pd.Timestamp) -> dict:
+    """fit_ratings arguments for the prior set in config.RATING_PRIOR ({} when there is none)."""
+    if not config.RATING_PRIOR:
+        return {}
+    from prior import Context
+    ctx = Context("xg", config.CURRENT_SEASON)
+    spec = {"prior": config.RATING_PRIOR, "k": config.PRIOR_K, "market_xi": config.PRIOR_MARKET_XI}
+    return {"prior": ctx.prior(spec, cutoff), "penalty": config.PRIOR_PENALTY, "teams": ctx.teams}
+
+
 def run(as_of: str | None = None, n_sims: int = config.N_SIMS, save: bool = True) -> SimResult:
     tm = load_team_matches(config.CURRENT_SEASON)
     fixtures = load_fixtures()
@@ -121,7 +137,8 @@ def run(as_of: str | None = None, n_sims: int = config.N_SIMS, save: bool = True
         tm = tm[tm["kickoff_time"] < cutoff]
         fixtures = pd.concat([late[late.home == 1].rename(columns={"team": "home_team", "opponent": "away_team"})
                               [fixtures.columns], fixtures]).sort_values("kickoff_time")
-    ratings = fit_ratings(tm, as_of=pd.Timestamp(as_of) if as_of else pd.Timestamp.today().normalize())
+    cutoff = pd.Timestamp(as_of) if as_of else pd.Timestamp.today().normalize()
+    ratings = fit_ratings(tm, as_of=cutoff, **live_prior(cutoff))
     res = simulate(ratings, league_table(tm), fixtures, n_sims=n_sims)
     if save:
         config.OUTPUTS.mkdir(exist_ok=True)

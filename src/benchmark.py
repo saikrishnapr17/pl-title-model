@@ -48,19 +48,21 @@ def fetch_football_data(season: str, league: str = "E0", max_age_hours: float = 
     return f
 
 
+def fd_to_fpl(name: str, fpl_names: set[str], season: str = "") -> str:
+    """football-data.co.uk team name -> the FPL Core name used in that season."""
+    for cand in config.FOOTBALL_DATA_NAMES.get(name, []) + [name]:
+        if cand in fpl_names:
+            return cand
+    raise KeyError(f"{season}: no FPL Core name for football-data team {name!r}")
+
+
 def load_odds(season: str, league: str = "E0") -> pd.DataFrame:
     f = fetch_football_data(season, league)
     d = pd.read_csv(f, encoding="latin-1").dropna(subset=["HomeTeam"]).copy()
     d["date"] = pd.to_datetime(d["Date"], dayfirst=True)
     names = set(team_names(season).values())
-
-    def fpl(name):
-        for cand in config.FOOTBALL_DATA_NAMES.get(name, []) + [name]:
-            if cand in names:
-                return cand
-        raise KeyError(f"{season}: no FPL Core name for football-data team {name!r}")
-
-    d["home_team"], d["away_team"] = d.HomeTeam.map(fpl), d.AwayTeam.map(fpl)
+    d["home_team"] = d.HomeTeam.map(lambda t: fd_to_fpl(t, names, season))
+    d["away_team"] = d.AwayTeam.map(lambda t: fd_to_fpl(t, names, season))
     for prefix, cols in [("bk", ["AvgH", "AvgD", "AvgA"]), ("bkc", ["AvgCH", "AvgCD", "AvgCA"])]:
         if set(cols) <= set(d):
             inv = 1 / d[cols].to_numpy(float)

@@ -43,10 +43,10 @@ def test_set(seasons=None) -> pd.DataFrame:
     return m
 
 
-def _walk(m: pd.DataFrame, tm: pd.DataFrame, predict_fn) -> np.ndarray:
+def _walk(m: pd.DataFrame, tm: pd.DataFrame, predict_fn, start_gw: int = START_GW) -> np.ndarray:
     """Call predict_fn(train_team_matches, matches_on_date, season, date) -> (k, 3) for each match date."""
     out = np.full((len(m), 3), np.nan)
-    for (season, date), grp in m[m.gameweek >= START_GW].groupby(["season", "date"]):
+    for (season, date), grp in m[m.gameweek >= start_gw].groupby(["season", "date"]):
         train = tm[(tm.season == season) & (tm.kickoff_time < date)]
         out[m.index.get_indexer(grp.index)] = predict_fn(train, grp, season, date)
     return out
@@ -100,10 +100,10 @@ def model_xg_average(rho=config.RHO):
     return fn
 
 
-def evaluate(fn, m=None, tm=None) -> tuple[float, pd.DataFrame]:
+def evaluate(fn, m=None, tm=None, start_gw: int = START_GW) -> tuple[float, pd.DataFrame]:
     m = test_set() if m is None else m
     tm = load_team_matches(config.HISTORY_SEASONS) if tm is None else tm
-    p = _walk(m, tm, fn)
+    p = _walk(m, tm, fn, start_gw)
     ok = ~np.isnan(p).any(1)
     scores = rps(p[ok], outcomes(m[ok]))
     detail = m.loc[ok, ["season", "match_id", "gameweek", "kickoff_time", "home_team", "away_team",
